@@ -1,5 +1,5 @@
-import { Body, Controller, Get, Param, Post, Query } from '@nestjs/common';
-import { ApiCreatedResponse, ApiOkResponse, ApiOperation, ApiTags } from '@nestjs/swagger';
+import { Body, Controller, Delete, Get, HttpCode, Param, Post, Query } from '@nestjs/common';
+import { ApiCreatedResponse, ApiNoContentResponse, ApiOkResponse, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { ApiErrors } from '../common/api-errors';
 import { CardSortDto, IdParamDto } from '../common/dto';
 import { BoardDetailsDto, BoardDto, CreateBoardDto } from './boards.dto';
@@ -29,4 +29,11 @@ export class BoardsController {
   findOne(@Param() params: IdParamDto, @Query() query: CardSortDto): Promise<BoardDetailsDto> {
     return this.boards.findOne(params.id, query);
   }
+
+  @Delete(':id')
+  @HttpCode(204)
+  @ApiOperation({ summary: 'Delete a board', description: 'Deletes the board and, through database cascades, all its lists, cards, comments and card-tag links.' })
+  @ApiNoContentResponse({ description: 'Board and all its contents deleted; no response body' })
+  @ApiErrors(400, 404)
+  remove(@Param() params: IdParamDto): Promise<void> { return this.boards.remove(params.id); }
 }

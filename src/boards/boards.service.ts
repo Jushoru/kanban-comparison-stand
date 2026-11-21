@@ -34,6 +34,16 @@ export class BoardsService {
     });
   }
 
+  async remove(id: string): Promise<void> {
+    await this.db.transaction(async (client) => {
+      // Serialize board deletion with card writes, which take the same row lock.
+      const result = await client.query('SELECT id FROM boards WHERE id = $1 FOR UPDATE', [id]);
+      if (!result.rowCount) throw new NotFoundException('Board not found');
+      // Lists, cards, comments and card-tag links are removed by FK ON DELETE CASCADE.
+      await client.query('DELETE FROM boards WHERE id = $1', [id]);
+    });
+  }
+
   private async details(client: SqlClient, id: string, sort: CardSortDto): Promise<BoardDetailsDto> {
     const board = (await client.query<BoardDto>(`SELECT ${boardColumns} FROM boards WHERE id = $1`, [id])).rows[0];
     if (!board) throw new NotFoundException('Board not found');

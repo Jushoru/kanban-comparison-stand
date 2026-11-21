@@ -160,6 +160,7 @@ Seed использует фиксированные IDs и UPSERT:
 | GET | `/api/boards` | Список досок: `createdAt DESC`, затем `id ASC` |
 | POST | `/api/boards` | Доска со списками Todo, In Progress, QA, Done |
 | GET | `/api/boards/:id` | Доска, упорядоченные списки и карточки с тегами |
+| DELETE | `/api/boards/:id` | Удаление доски, её списков, карточек, комментариев и связей карточек с тегами (`204`) |
 | GET | `/api/users` | Статические пользователи, по имени и ID |
 | GET | `/api/tags` | Теги, по имени и ID |
 | POST | `/api/cards` | Созданная карточка |
