@@ -4,8 +4,9 @@
 Читает results/raw/*.json (манифесты) + results/raw/*_summary.json (k6),
 строит results/processed/runs.csv, печатает сводную статистику по
 (target, concurrency), сравнивает same_board vs different_boards на каждом
-уровне concurrency (Mann-Whitney + δ Клиффа по p95 и по частоте ошибок) и
-рисует графики в results/processed/.
+уровне concurrency (Mann-Whitney + δ Клиффа по p95 и по частоте ошибок),
+проверяет дрейф p95 по порядку прогонов (Спирмен, п. 5.5 ПР3) и рисует
+графики в results/processed/.
 
 Единица анализа — один прогон (run): p95 и доля ошибок ОДНОГО прогона —
 одно наблюдение, n равно числу повторений, а не числу HTTP-запросов.
@@ -30,12 +31,25 @@ from scipy import stats
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def metric_values(metrics: dict, name: str) -> dict:
+    """Values of one k6 metric.
+
+    `k6 run --summary-export` (его использует раннер) пишет значения метрики
+    плоско: {"count": 10, "rate": 0.3} или {"med": ..., "p(95)": ...}. Формат
+    handleSummary() вкладывает их в "values" — поддерживаются оба.
+    Метрика, в которую за прогон не было ни одной записи (например, status_5xx
+    без ошибок), в summary отсутствует — это ноль, а не пропуск.
+    """
+    metric = metrics.get(name, {})
+    return metric.get("values", metric)
+
+
 def counter(metrics: dict, name: str) -> int:
-    return int(metrics.get(name, {}).get("values", {}).get("count", 0))
+    return int(metric_values(metrics, name).get("count", 0))
 
 
 def trend(metrics: dict, name: str, stat: str) -> float:
-    return float(metrics.get(name, {}).get("values", {}).get(stat, float("nan")))
+    return float(metric_values(metrics, name).get(stat, float("nan")))
 
 
 def load_runs(raw_dir: Path) -> pd.DataFrame:
@@ -59,6 +73,8 @@ def load_runs(raw_dir: Path) -> pd.DataFrame:
             **meta["params"],
             "rep": meta["repetition"],
             "run_id": meta["run_id"],
+            "started_at": meta.get("started_at"),
+            "order_in_series": meta.get("order_in_series"),
             "p50_ms": trend(metrics, "http_req_duration", "med"),
             "p95_ms": trend(metrics, "http_req_duration", "p(95)"),
             "total_requests": total,
@@ -68,7 +84,15 @@ def load_runs(raw_dir: Path) -> pd.DataFrame:
             "error_rate_5xx": err_5xx / total if total else float("nan"),
             "error_rate_any": (err_4xx + err_5xx) / total if total else float("nan"),
         })
-    return pd.DataFrame(rows)
+    df = pd.DataFrame(rows)
+    if not df.empty:
+        # Ось времени для проверки дрейфа: номер прогона по фактическому
+        # времени запуска. Если серия перезапускалась, прогоны обеих попыток
+        # выстраиваются в один общий порядок.
+        # format="ISO8601": isoformat() опускает микросекунды, когда они равны нулю
+        df["run_order"] = (pd.to_datetime(df["started_at"], utc=True, format="ISO8601")
+                           .rank(method="first").astype(int))
+    return df
 
 
 def cliffs_delta(a: np.ndarray, b: np.ndarray) -> float:
@@ -111,12 +135,91 @@ def compare_targets(df: pd.DataFrame) -> None:
 
         ea = g.query("target == 'same_board'")["error_rate_any"].to_numpy()
         eb = g.query("target == 'different_boards'")["error_rate_any"].to_numpy()
-        _, p_err = stats.mannwhitneyu(ea, eb, alternative="two-sided")
-        delta_err = cliffs_delta(ea, eb)
+        if np.all(ea == ea[0]) and np.all(eb == ea[0]):
+            # Тест не определён (нулевая дисперсия) — например, ошибок нет ни в одном прогоне.
+            err_text = f"error_rate одинакова во всех прогонах обеих групп ({ea[0]:.4f}) — различий нет"
+        else:
+            _, p_err = stats.mannwhitneyu(ea, eb, alternative="two-sided")
+            err_text = f"error_rate Mann-Whitney p={p_err:.4f}, δ={cliffs_delta(ea, eb):+.2f}"
 
         print(f"concurrency={concurrency}: "
-              f"p95 Mann-Whitney p={p_lat:.4f}, δ={delta_lat:+.2f}  |  "
-              f"error_rate Mann-Whitney p={p_err:.4f}, δ={delta_err:+.2f}")
+              f"p95 Mann-Whitney p={p_lat:.4f}, δ={delta_lat:+.2f}  |  {err_text}")
+
+
+def spearman(x, y) -> tuple[float, float]:
+    """Spearman ρ and two-sided p; NaN when undefined (n < 3 or a constant series)."""
+    x = np.asarray(x, dtype=float)
+    y = np.asarray(y, dtype=float)
+    if len(x) < 3 or np.all(x == x[0]) or np.all(y == y[0]):
+        return float("nan"), float("nan")
+    res = stats.spearmanr(x, y)
+    return float(res.statistic), float(res.pvalue)
+
+
+def holm(pvalues: list[float]) -> list[float]:
+    """Holm–Bonferroni adjusted p-values; NaN entries stay NaN and are not counted."""
+    idx = sorted((i for i, p in enumerate(pvalues) if not np.isnan(p)), key=lambda i: pvalues[i])
+    adjusted = [float("nan")] * len(pvalues)
+    running = 0.0
+    for rank, i in enumerate(idx):
+        running = max(running, min(1.0, (len(idx) - rank) * pvalues[i]))
+        adjusted[i] = running
+    return adjusted
+
+
+def plot_order(order, values, ylabel: str, title: str, path: Path, ref: float | None = None) -> None:
+    """Scatter of a per-run value against the run's position in the series, with a rolling median."""
+    series = pd.Series(np.asarray(values, dtype=float), index=np.asarray(order)).sort_index()
+    window = max(3, len(series) // 10)
+    fig, ax = plt.subplots(figsize=(10, 4))
+    ax.scatter(series.index, series.to_numpy(), s=14, alpha=0.7, color="black", label="прогон")
+    ax.plot(series.index, series.rolling(window, center=True, min_periods=1).median().to_numpy(),
+            color="tab:red", label=f"скользящая медиана ({window} прогонов)")
+    if ref is not None:
+        ax.axhline(ref, color="grey", linestyle="--", linewidth=1)
+    ax.set_xlabel("порядковый номер прогона в серии")
+    ax.set_ylabel(ylabel)
+    ax.set_title(title)
+    ax.legend()
+    fig.tight_layout()
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+
+
+def drift(df: pd.DataFrame, out_dir: Path) -> None:
+    """Стабильность во времени (п. 5.5 ПР3): нет ли систематического дрейфа p95 по ходу серии.
+
+    1) Внутри каждой конфигурации — корреляция Спирмена между порядковым
+       номером прогона и p95, с поправкой Холма на число конфигураций.
+    2) По всей серии — p95, делённый на медиану своей конфигурации, против
+       порядкового номера: так прогоны разных конфигураций сравнимы между
+       собой, и наблюдений больше (80 вместо 10).
+    ρ > 0 — p95 растёт к концу серии (например, деградация сети или Aiven),
+    ρ < 0 — задержка падает (стенд "разогревается").
+    """
+    print("\n--- дрейф p95 по порядку прогонов (Спирмен) ---")
+    rows = []
+    for (target, concurrency), g in df.groupby(["target", "concurrency"]):
+        rho, p = spearman(g["run_order"], g["p95_ms"])
+        rows.append({"config": f"{target} / c={concurrency}", "n": len(g), "rho": rho, "p": p})
+    table = pd.DataFrame(rows)
+    table["p_holm"] = holm(table["p"].tolist())
+
+    relative = df["p95_ms"] / df.groupby(["target", "concurrency"])["p95_ms"].transform("median")
+    rho_all, p_all = spearman(df["run_order"], relative)
+    table.loc[len(table)] = {"config": "вся серия (p95 / медиана конфигурации)", "n": len(df),
+                             "rho": rho_all, "p": p_all, "p_holm": p_all}
+    print(table.to_string(index=False, float_format=lambda v: f"{v:.3f}"))
+    flagged = table[table["p_holm"] < 0.05]
+    if flagged.empty:
+        print("Систематического дрейфа не обнаружено: во всех строках p_holm >= 0.05.")
+    else:
+        print(f"ВНИМАНИЕ: значимый дрейф в строках: {', '.join(flagged['config'])} — см. p95_vs_order.png")
+    table.to_csv(out_dir / "drift.csv", index=False)
+
+    plot_order(df["run_order"], relative, "p95 / медиана p95 своей конфигурации",
+               f"Дрейф p95 по ходу серии (Спирмен ρ={rho_all:+.2f}, p={p_all:.3f})",
+               out_dir / "p95_vs_order.png", ref=1.0)
 
 
 def plot(df: pd.DataFrame, out_dir: Path) -> None:
@@ -131,7 +234,7 @@ def plot(df: pd.DataFrame, out_dir: Path) -> None:
     def boxplot(column: str, ylabel: str, title: str, filename: str, scale: float = 1.0) -> None:
         fig, ax = plt.subplots(figsize=(10, 5))
         data = [df.loc[df["config"] == cfg, column].to_numpy() * scale for cfg in order]
-        ax.boxplot(data, labels=order, showmeans=True)
+        ax.boxplot(data, tick_labels=order, showmeans=True)
         for i, d in enumerate(data, start=1):
             ax.scatter(np.full(len(d), i), d, alpha=0.5, s=12, color="black")
         ax.set_ylabel(ylabel)
@@ -167,6 +270,16 @@ def analyze_aa(raw_dir: Path) -> None:
           f"IQR={df['p95_ms'].quantile(.75) - df['p95_ms'].quantile(.25):.1f} мс — это и есть шум стенда "
           "в абсолютных числах: эффект меньше него статистически не обнаружить.")
 
+    rho, p = spearman(df["run_order"], df["p95_ms"])
+    print(f"  дрейф p95 по порядку прогонов: Спирмен ρ={rho:+.2f}, p={p:.4f} "
+          "(ожидаем p не значимо — нет тренда внутри одной конфигурации)")
+    out_dir = ROOT / "results" / "processed"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    plot_order(df["run_order"], df["p95_ms"], "p95 задержки, мс",
+               f"A/A: p95 по ходу серии (Спирмен ρ={rho:+.2f}, p={p:.3f})",
+               out_dir / "aa_p95_vs_order.png")
+    print(f"  график: {out_dir / 'aa_p95_vs_order.png'}")
+
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
@@ -190,9 +303,11 @@ def main() -> None:
 
     print(summarize(df).to_string())
     compare_targets(df)
+    drift(df, processed_dir)
     plot(df, processed_dir)
-    print(f"\nCSV: {processed_dir / 'runs.csv'}")
-    print(f"Графики: {processed_dir / 'p95_boxplot.png'}, {processed_dir / 'error_rate_boxplot.png'}")
+    print(f"\nCSV: {processed_dir / 'runs.csv'}, {processed_dir / 'drift.csv'}")
+    print("Графики: " + ", ".join(str(processed_dir / name) for name in
+                                  ("p95_boxplot.png", "error_rate_boxplot.png", "p95_vs_order.png")))
 
 
 if __name__ == "__main__":

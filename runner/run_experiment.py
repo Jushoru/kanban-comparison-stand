@@ -4,8 +4,9 @@
 Режимы:
   smoke       Поднимает backend, проверяет /api/health, /docs, /docs-json,
               создаёт и удаляет одну тестовую доску, отдельно измеряет
-              задержку первого запроса после старта контейнера (холодный
-              пул/TLS-хендшейк к Aiven) против пяти последующих "тёплых".
+              задержку первого GET /api/health после старта контейнера
+              (холодный пул: первое TLS-соединение к Aiven) против пяти
+              последующих "тёплых" GET /api/health — одна и та же операция.
   aa          A/A-тест: один и тот же конфиг (aa_test в experiment.yaml)
               гоняется repetitions раз подряд, в случайном порядке —
               оценка "шума" стенда перед основным экспериментом.
@@ -15,8 +16,9 @@
 Каждый прогон: пересоздаёт контейнер backend (чистое состояние пула),
 ждёт /api/health, создаёт доску(и) под нужный target, гоняет k6
 (прогрев, затем измеряемый прогон с --summary-export), пишет манифест
-(git commit, образы, параметры, сид, время, характеристики машины)
-и сам summary в results/raw/, затем удаляет созданные доски.
+(git commit, образы, параметры, сид, порядковый номер в серии, время,
+характеристики машины) и сам summary в results/raw/ (A/A — в
+results/raw_aa/), затем удаляет созданные доски.
 
 Использование (из корня репозитория, после `pip install -r runner/requirements.txt`):
   python runner/run_experiment.py --mode smoke
@@ -41,6 +43,7 @@ import requests
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
+RESULTS = ROOT / "results"  # смонтирован в контейнер k6 как /results
 BASE_URL = "http://localhost:3000/api"
 
 
@@ -55,16 +58,42 @@ def docker_compose(*args: str, check: bool = True) -> str:
     return sh("docker", "compose", *args, check=check)
 
 
-def wait_healthy(timeout_s: float = 60.0) -> float:
-    """Polls /api/health; returns seconds elapsed until the first 200."""
+def timed_get(url: str, timeout_s: float = 10.0) -> tuple[int, float]:
+    """GET url; returns (status code, latency in ms)."""
+    t0 = time.monotonic()
+    r = requests.get(url, timeout=timeout_s)
+    return r.status_code, (time.monotonic() - t0) * 1000
+
+
+def wait_healthy(timeout_s: float = 60.0) -> dict:
+    """Polls /api/health until the first 200.
+
+    Пул pg подключается лениво (src/database/pool.ts), а /api/health делает
+    SELECT 1 — поэтому сразу после пересоздания контейнера первый успешный
+    ответ /api/health включает открытие первого TLS-соединения к Aiven.
+    Возвращает время от начала опроса до этого ответа, задержку самого этого
+    запроса и число попыток. Ответы не-200 до него (например, 503, пока база
+    недоступна) означают, что соединение могло открыться раньше, и холодный
+    замер тогда не "чистый" — это видно по полю non_200_statuses.
+    """
     start = time.monotonic()
+    attempts = 0
+    non_200: list[int] = []
     while time.monotonic() - start < timeout_s:
+        attempts += 1
         try:
-            r = requests.get(f"{BASE_URL}/health", timeout=3)
-            if r.status_code == 200:
-                return time.monotonic() - start
+            status, latency_ms = timed_get(f"{BASE_URL}/health")
         except requests.RequestException:
-            pass
+            time.sleep(0.5)  # контейнер ещё не слушает порт
+            continue
+        if status == 200:
+            return {
+                "elapsed_s": time.monotonic() - start,
+                "first_ok_ms": latency_ms,
+                "attempts": attempts,
+                "non_200_statuses": non_200,
+            }
+        non_200.append(status)
         time.sleep(0.5)
     raise TimeoutError(f"backend did not become healthy within {timeout_s}s")
 
@@ -99,7 +128,8 @@ def setup_boards(target: str, concurrency: int, run_id: str) -> tuple[list[str],
 
 
 def run_k6(list_ids: list[str], concurrency: int, duration_s: int, timeout_ms: int,
-           summary_name: str | None) -> None:
+           summary_path: str | None) -> None:
+    """Runs k6 in its container; summary_path is relative to results/, e.g. 'raw/<run>_summary.json'."""
     env = {
         "BASE_URL": "http://backend:3000/api",
         "LIST_IDS": json.dumps(list_ids),
@@ -111,10 +141,14 @@ def run_k6(list_ids: list[str], concurrency: int, duration_s: int, timeout_ms: i
     for key, value in env.items():
         env_args += ["-e", f"{key}={value}"]
     k6_args = ["run"]
-    if summary_name is not None:
-        k6_args.append(f"--summary-export=/results/{summary_name}")
+    if summary_path is not None:
+        k6_args.append(f"--summary-export=/results/{summary_path}")
     k6_args.append("/scripts/scenario.js")
-    docker_compose("--profile", "run", "run", "--rm", *env_args, "k6", *k6_args)
+    # Образ grafana/k6 работает от пользователя k6 (uid 12345), а results/ на
+    # Linux-хосте принадлежит текущему пользователю — без --user k6 не сможет
+    # записать summary в смонтированный каталог.
+    user_args = ["--user", f"{os.getuid()}:{os.getgid()}"] if hasattr(os, "getuid") else []
+    docker_compose("--profile", "run", "run", "--rm", *user_args, *env_args, "k6", *k6_args)
 
 
 def tool_version(*args: str) -> str | None:
@@ -133,11 +167,12 @@ def total_ram_gb() -> float | None:
         return None
 
 
-def manifest(run_id: str, params: dict, rep: int, seed: int) -> dict:
+def manifest(run_id: str, params: dict, rep: int, seed: int, order: int) -> dict:
     return {
         "run_id": run_id,
         "params": params,
         "repetition": rep,
+        "order_in_series": order,  # порядковый номер прогона в серии (после рандомизации)
         "seed": seed,
         "git_commit": sh("git", "rev-parse", "HEAD", check=False),
         "git_dirty": bool(sh("git", "status", "--porcelain", check=False)),
@@ -158,7 +193,7 @@ def manifest(run_id: str, params: dict, rep: int, seed: int) -> dict:
     }
 
 
-def execute_run(cfg: dict, params: dict, rep: int, out_dir: Path) -> None:
+def execute_run(cfg: dict, params: dict, rep: int, out_dir: Path, order: int) -> None:
     run_id = f"{params['target']}_c{params['concurrency']}_r{rep}_{uuid.uuid4().hex[:6]}"
     print(f"=== {run_id} ===")
 
@@ -171,10 +206,11 @@ def execute_run(cfg: dict, params: dict, rep: int, out_dir: Path) -> None:
         # поглощает "холодный старт" пула/TLS-соединения к Aiven.
         run_k6(list_ids, params["concurrency"], cfg["warmup_seconds"], cfg["request_timeout_ms"], None)
 
-        summary_name = f"{run_id}_summary.json"
-        run_k6(list_ids, params["concurrency"], cfg["duration_seconds"], cfg["request_timeout_ms"], summary_name)
+        # summary кладётся в тот же каталог, что и манифест (raw/ или raw_aa/)
+        summary_path = f"{out_dir.relative_to(RESULTS).as_posix()}/{run_id}_summary.json"
+        run_k6(list_ids, params["concurrency"], cfg["duration_seconds"], cfg["request_timeout_ms"], summary_path)
 
-        meta = manifest(run_id, params, rep, cfg["seed"])
+        meta = manifest(run_id, params, rep, cfg["seed"], order)
         (out_dir / f"{run_id}.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
     finally:
         for board_id in board_ids:
@@ -196,66 +232,74 @@ def build_plan(cfg: dict) -> list[dict]:
 
 def mode_experiment(cfg: dict) -> None:
     docker_compose("build", "backend")
-    out_dir = ROOT / "results" / "raw"
+    out_dir = RESULTS / "raw"
     out_dir.mkdir(parents=True, exist_ok=True)
     plan = build_plan(cfg)
     for i, p in enumerate(plan, 1):
         rep = p.pop("rep")
         print(f"[{i}/{len(plan)}]")
-        execute_run(cfg, p, rep, out_dir)
+        execute_run(cfg, p, rep, out_dir, i)
 
 
 def mode_aa(cfg: dict) -> None:
     docker_compose("build", "backend")
     aa = cfg["aa_test"]
-    out_dir = ROOT / "results" / "raw_aa"
+    out_dir = RESULTS / "raw_aa"
     out_dir.mkdir(parents=True, exist_ok=True)
     params = {"target": aa["target"], "concurrency": aa["concurrency"]}
     order = list(range(aa["repetitions"]))
     random.Random(cfg["seed"]).shuffle(order)
     for i, rep in enumerate(order, 1):
         print(f"[A/A {i}/{len(order)}]")
-        execute_run(cfg, params, rep, out_dir)
+        execute_run(cfg, params, rep, out_dir, i)
 
 
 def mode_smoke(cfg: dict) -> None:
     docker_compose("build", "backend")
     docker_compose("up", "-d", "--force-recreate", "backend")
-    cold_elapsed = wait_healthy()
-    print(f"health OK after container start: {cold_elapsed:.2f}s")
+
+    # Холодный vs тёплый запрос — одна и та же операция (GET /api/health,
+    # внутри SELECT 1). Холодный — первый успешный ответ после пересоздания
+    # контейнера: в него входит открытие TLS-соединения пула к Aiven.
+    # Тёплые — пять следующих подряд, через уже открытое соединение.
+    # Побочное наблюдение для угроз валидности (п. 5.6): Aiven free/trial
+    # может ощутимо медленнее отвечать на первое соединение.
+    health = wait_healthy()
+    cold_ms = health["first_ok_ms"]
+    warm_ms = [timed_get(f"{BASE_URL}/health")[1] for _ in range(5)]
+    clean = not health["non_200_statuses"]
+    print(f"backend healthy {health['elapsed_s']:.2f}s after container start "
+          f"({health['attempts']} attempts)")
+    print(f"cold GET /api/health: {cold_ms:.0f} ms" + ("" if clean else
+          f"  [не чистый замер: до него были ответы {health['non_200_statuses']}]"))
+    print(f"warm GET /api/health (5x): {[round(t) for t in warm_ms]} ms, "
+          f"cold/median(warm) = {cold_ms / sorted(warm_ms)[2]:.1f}x")
 
     checks = [
-        ("health", f"{BASE_URL}/health"),
         ("docs", "http://localhost:3000/docs"),
         ("docs-json", "http://localhost:3000/docs-json"),
     ]
     for name, url in checks:
-        r = requests.get(url, timeout=10)
-        print(f"{name}: {r.status_code}")
-        assert r.status_code == 200, f"{name} did not return 200"
+        status, _ = timed_get(url)
+        print(f"{name}: {status}")
+        assert status == 200, f"{name} did not return 200"
 
-    # Холодный vs тёплый запрос — побочное наблюдение для раздела "угрозы
-    # валидности": Aiven free/trial иногда ощутимо медленнее отвечает на
-    # первое соединение после простоя, что похоже на симптом с демонстрации.
-    t0 = time.monotonic()
+    # Функциональная проверка пути записи (без замера времени): доска
+    # создаётся и удаляется — значит, миграции применены и запись в Aiven работает.
     board = create_board("smoke-test")
-    cold_ms = (time.monotonic() - t0) * 1000
-    warm_ms = []
-    for _ in range(5):
-        t1 = time.monotonic()
-        requests.get(f"{BASE_URL}/boards/{board['id']}", timeout=10)
-        warm_ms.append((time.monotonic() - t1) * 1000)
-    delete_board(board["id"])
+    r = requests.delete(f"{BASE_URL}/boards/{board['id']}", timeout=10)
+    print(f"create board: OK, delete board: {r.status_code}")
+    assert r.status_code == 204, "DELETE /boards/:id did not return 204"
 
-    print(f"cold POST /boards: {cold_ms:.0f} ms")
-    print(f"warm GET /boards/:id (5x): {[round(t) for t in warm_ms]} ms")
-
-    out_path = ROOT / "results" / "smoke.json"
+    out_path = RESULTS / "smoke.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps({
-        "cold_container_health_s": cold_elapsed,
-        "cold_create_board_ms": cold_ms,
-        "warm_get_board_ms": warm_ms,
+        "container_start_to_healthy_s": health["elapsed_s"],
+        "health_attempts": health["attempts"],
+        "non_200_before_healthy": health["non_200_statuses"],
+        "cold_health_ms": cold_ms,
+        "warm_health_ms": warm_ms,
+        "cold_measurement_clean": clean,
     }, indent=2), encoding="utf-8")
     print(f"smoke OK, written to {out_path}")
 

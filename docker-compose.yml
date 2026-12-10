@@ -35,7 +35,7 @@ services:
     profiles: ["run"] # запускается только раннером, не через `docker compose up`
     volumes:
       - ./k6:/scripts:ro
-      - ./results/raw:/results
+      - ./results:/results # summary пишется в raw/ или raw_aa/ — туда же, где манифест прогона
     deploy:
       resources:
         limits:
