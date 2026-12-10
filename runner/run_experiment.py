@@ -33,6 +33,7 @@ import json
 import os
 import platform
 import random
+import re
 import subprocess
 import time
 import uuid
@@ -99,9 +100,19 @@ def wait_healthy(timeout_s: float = 60.0) -> dict:
 
 
 def create_board(title: str) -> dict:
-    r = requests.post(f"{BASE_URL}/boards", json={"title": title, "description": "stand run"}, timeout=10)
-    r.raise_for_status()
-    return r.json()
+    # подготовка данных не входит в замер: допускаем медленный первый запрос
+    # к внешней БД (TLS, новые соединения) и несколько повторов
+    last_error: Exception | None = None
+    for attempt in range(1, 6):
+        try:
+            r = requests.post(f"{BASE_URL}/boards", json={"title": title, "description": "stand run"}, timeout=30)
+            r.raise_for_status()
+            return r.json()
+        except requests.RequestException as exc:
+            last_error = exc
+            print(f"create_board attempt {attempt}/5 failed: {exc}")
+            time.sleep(3)
+    raise RuntimeError(f"create_board failed after 5 attempts: {last_error}")
 
 
 def todo_list_id(board: dict) -> str:
@@ -213,8 +224,32 @@ def execute_run(cfg: dict, params: dict, rep: int, out_dir: Path, order: int) ->
         meta = manifest(run_id, params, rep, cfg["seed"], order)
         (out_dir / f"{run_id}.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
     finally:
+        save_backend_log(out_dir, run_id)
         for board_id in board_ids:
             delete_board(board_id)
+
+
+def save_backend_log(out_dir: Path, run_id: str) -> None:
+    """Лог бэкенда за прогон (контейнер пересоздаётся перед каждым прогоном).
+
+    Нужен, чтобы разбирать сбои соединения с БД (503/таймауты) постфактум.
+    Строки URI подключения на всякий случай маскируются.
+    """
+    try:
+        log = docker_compose("logs", "--no-color", "--no-log-prefix", "backend", check=False)
+        log = re.sub(r"postgres(?:ql)?://\S+", "postgres://<hidden>", log)
+        (out_dir / f"{run_id}_backend.log").write_text(log + "\n", encoding="utf-8")
+    except Exception as exc:  # лог вспомогателен, прогон из-за него не падает
+        print(f"backend log not saved: {exc}")
+
+
+def progress_line(prefix: str, i: int, n: int, t0: float) -> str:
+    """[A/A 5/20] 12:34:56, прошло 05:10, осталось ~15:30 (оценка по среднему прогону)."""
+    elapsed = time.monotonic() - t0
+    eta = elapsed / (i - 1) * (n - i + 1) if i > 1 else 0
+    fmt = lambda sec: f"{int(sec // 60):02d}:{int(sec % 60):02d}"
+    eta_part = f", осталось ~{fmt(eta)}" if i > 1 else ""
+    return f"[{prefix}{i}/{n}] {datetime.now().strftime('%H:%M:%S')}, прошло {fmt(elapsed)}{eta_part}"
 
 
 def build_plan(cfg: dict) -> list[dict]:
@@ -235,9 +270,10 @@ def mode_experiment(cfg: dict) -> None:
     out_dir = RESULTS / "raw"
     out_dir.mkdir(parents=True, exist_ok=True)
     plan = build_plan(cfg)
+    t0 = time.monotonic()
     for i, p in enumerate(plan, 1):
         rep = p.pop("rep")
-        print(f"[{i}/{len(plan)}]")
+        print(progress_line("", i, len(plan), t0))
         execute_run(cfg, p, rep, out_dir, i)
 
 
@@ -249,8 +285,9 @@ def mode_aa(cfg: dict) -> None:
     params = {"target": aa["target"], "concurrency": aa["concurrency"]}
     order = list(range(aa["repetitions"]))
     random.Random(cfg["seed"]).shuffle(order)
+    t0 = time.monotonic()
     for i, rep in enumerate(order, 1):
-        print(f"[A/A {i}/{len(order)}]")
+        print(progress_line("A/A ", i, len(order), t0))
         execute_run(cfg, params, rep, out_dir, i)
 
 

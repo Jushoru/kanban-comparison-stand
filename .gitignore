@@ -11,8 +11,6 @@ coverage/
 .idea/
 .vscode/
 
-# Стенд ПР3/ПР4: сырые/обработанные результаты прогонов не версионируются,
-# только код и конфиги стенда.
 results/raw/
 results/raw_aa/
 results/processed/
@@ -20,3 +18,9 @@ results/smoke.json
 __pycache__/
 *.pyc
 .venv/
+
+CLAUDE.md 
+build_report.js
+
+results/archive/
+results/logs/
