@@ -14,7 +14,13 @@
     "test:postgres": "jest --config test/jest-postgres.config.cjs --runInBand",
     "test:smoke": "node test/smoke.cjs",
     "db:migrate": "ts-node src/database/tools/migrate.ts",
-    "db:seed": "ts-node src/database/tools/seed.ts"
+    "db:seed": "ts-node src/database/tools/seed.ts",
+    "stand:smoke": "python runner/run_experiment.py --mode smoke",
+    "stand:aa": "python runner/run_experiment.py --mode aa",
+    "stand:aa:analyze": "python analysis/analyze.py --aa",
+    "stand:experiment": "python runner/run_experiment.py --mode experiment",
+    "stand:analyze": "python analysis/analyze.py",
+    "stand:down": "docker compose down"
   },
   "dependencies": {
     "@nestjs/common": "^11.1.0",
