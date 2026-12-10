@@ -344,9 +344,14 @@ flowchart LR
 ```
 
 Тестируемая система не вынесена в отдельный подкаталог `sut/`, как в
-примере ПР4: этот backend уже самостоятельный репозиторий, поэтому
+примере ПР4: стенд размещён в отдельном репозитории `kanban-comparison-stand`,
+который является форком репозитория backend (`kanban-comparison-backend`) —
+копией с общей историей коммитов и полным кодом backend. Поэтому
 `docker-compose.yml` собирает образ из корневого `Dockerfile`
-(`build: { context: . }`). PostgreSQL не поднимается локально: устойчивость
+(`build: { context: . }`), а изменения backend переносятся в стенд из
+исходного репозитория (`git fetch upstream`, `git merge upstream/main`). Сам
+репозиторий backend файлов стенда не содержит, поэтому общая серверная часть
+будущего сравнения фронтендов остаётся без изменений. PostgreSQL не поднимается локально: устойчивость
 **реального** соединения с Aiven под нагрузкой — предмет исследования, а не
 деталь, которую стоит прятать за локальной БД.
 
@@ -436,7 +441,7 @@ flowchart LR
 #### 5.7. Черновик структуры репозитория
 
 ```text
-kanban-comparison-backend/
+kanban-comparison-stand/    # форк kanban-comparison-backend + файлы стенда
 ├── src/                    # backend (NestJS) — тестируемая система
 ├── Dockerfile              # образ backend, используется стендом как есть
 ├── docker-compose.yml      # backend + k6 (профиль "run")
@@ -456,6 +461,7 @@ kanban-comparison-backend/
 └── docs/
     ├── STAND.md            # описание стенда для README
     ├── pr3-report.md       # этот отчёт
+    ├── pr3-report.docx     # этот отчёт в формате Word
     └── pr4-report.md       # отчёт по ПР4 (после прогона)
 ```
 

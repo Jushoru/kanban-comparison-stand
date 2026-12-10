@@ -65,9 +65,12 @@ docker compose
 PostgreSQL не поднимается локально: устойчивость **реального** соединения с
 Aiven под нагрузкой — предмет исследования, а не деталь инфраструктуры,
 которую стоит прятать за локальной БД. Тестируемая система не вынесена
-в отдельный подкаталог `sut/`, как в шаблоне ПР4, — этот backend уже
-самостоятельный репозиторий, поэтому `docker-compose.yml` собирает образ из
-корневого `Dockerfile` (`build: { context: . }`).
+в отдельный подкаталог `sut/`, как в шаблоне ПР4: этот репозиторий
+(`kanban-comparison-stand`) — форк `kanban-comparison-backend` с полным кодом
+backend, поэтому `docker-compose.yml` собирает образ из корневого `Dockerfile`
+(`build: { context: . }`). Изменения backend подтягиваются из исходного
+репозитория: `git fetch upstream` и `git merge upstream/main` (remote `upstream`
+указывает на `kanban-comparison-backend`, push в него отключён).
 
 ## Как запустить
 
