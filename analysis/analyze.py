@@ -77,10 +77,13 @@ def load_runs(raw_dir: Path) -> pd.DataFrame:
             "order_in_series": meta.get("order_in_series"),
             "p50_ms": trend(metrics, "http_req_duration", "med"),
             "p95_ms": trend(metrics, "http_req_duration", "p(95)"),
+            "min_ms": trend(metrics, "http_req_duration", "min"),
+            "rps": trend(metrics, "http_reqs", "rate"),
             "total_requests": total,
             "status_2xx": counter(metrics, "status_2xx"),
             "status_4xx": err_4xx,
             "status_5xx": err_5xx,
+            "status_other": counter(metrics, "status_other"),
             "error_rate_5xx": err_5xx / total if total else float("nan"),
             "error_rate_any": (err_4xx + err_5xx) / total if total else float("nan"),
         })
@@ -118,12 +121,18 @@ def summarize(df: pd.DataFrame) -> pd.DataFrame:
             "p95_ci_high": hi,
             "error_rate_5xx_mean": float(group["error_rate_5xx"].mean()),
             "error_rate_any_mean": float(group["error_rate_any"].mean()),
+            "rps_median": float(group["rps"].median()),
+            "requests": int(group["total_requests"].sum()),
+            "n_5xx": int(group["status_5xx"].sum()),
+            "n_timeout": int(group["status_other"].sum()),
+            "runs_with_5xx": int((group["status_5xx"] > 0).sum()),
         })
     return df.groupby(["target", "concurrency"]).apply(agg, include_groups=False)
 
 
 def compare_targets(df: pd.DataFrame) -> None:
     print("\n--- same_board vs different_boards по уровням concurrency ---")
+    rows = []
     for concurrency, g in df.groupby("concurrency"):
         a = g.query("target == 'same_board'")["p95_ms"].to_numpy()
         b = g.query("target == 'different_boards'")["p95_ms"].to_numpy()
@@ -141,9 +150,13 @@ def compare_targets(df: pd.DataFrame) -> None:
         else:
             _, p_err = stats.mannwhitneyu(ea, eb, alternative="two-sided")
             err_text = f"error_rate Mann-Whitney p={p_err:.4f}, δ={cliffs_delta(ea, eb):+.2f}"
+        rows.append((concurrency, p_lat, delta_lat, err_text))
 
+    # Поправка Холма по четырём сравнениям p95 (по одному на уровень concurrency).
+    adjusted = holm([r[1] for r in rows])
+    for (concurrency, p_lat, delta_lat, err_text), p_holm in zip(rows, adjusted):
         print(f"concurrency={concurrency}: "
-              f"p95 Mann-Whitney p={p_lat:.4f}, δ={delta_lat:+.2f}  |  {err_text}")
+              f"p95 Mann-Whitney p={p_lat:.4f} (Холм: {p_holm:.4f}), δ={delta_lat:+.2f}  |  {err_text}")
 
 
 def spearman(x, y) -> tuple[float, float]:
@@ -249,7 +262,7 @@ def plot(df: pd.DataFrame, out_dir: Path) -> None:
             "error_rate_boxplot.png", scale=100.0)
 
 
-def analyze_aa(raw_dir: Path) -> None:
+def analyze_aa(raw_dir: Path, out_dir: Path) -> None:
     df = load_runs(raw_dir)
     if df.empty:
         print(f"A/A: нет данных в {raw_dir}")
@@ -261,7 +274,17 @@ def analyze_aa(raw_dir: Path) -> None:
     _, p_lat = stats.mannwhitneyu(group_a["p95_ms"], group_b["p95_ms"], alternative="two-sided")
     delta_lat = cliffs_delta(group_a["p95_ms"].to_numpy(), group_b["p95_ms"].to_numpy())
 
-    print(f"A/A-тест (n={len(df)}, случайное разбиение на 2 группы по {half}):")
+    # Таблица прогонов: объективный признак «сбойного» прогона — хотя бы один
+    # ответ 5xx или запрос без ответа (таймаут k6).
+    runs = df.sort_values("order_in_series")[
+        ["order_in_series", "p95_ms", "min_ms", "total_requests", "status_5xx", "status_other"]].copy()
+    runs["сбой"] = (runs["status_5xx"] > 0) | (runs["status_other"] > 0)
+    print(f"Прогоны A/A по порядку (сбой = есть 5xx или таймаут): сбойных {int(runs['сбой'].sum())} из {len(runs)}")
+    print(runs.round(0).to_string(index=False))
+    out_dir.mkdir(parents=True, exist_ok=True)
+    runs.to_csv(out_dir / "aa_runs.csv", index=False)
+
+    print(f"\nA/A-тест (n={len(df)}, случайное разбиение (seed=0) на 2 группы по {half}):")
     print(f"  p95: Mann-Whitney p={p_lat:.4f}, δ={delta_lat:+.2f} "
           "(ожидаем p не значимо и |δ| малый — это и есть 'шум стенда')")
     print(f"  error_rate_any: группа A mean={group_a['error_rate_any'].mean():.4f}, "
@@ -273,8 +296,6 @@ def analyze_aa(raw_dir: Path) -> None:
     rho, p = spearman(df["run_order"], df["p95_ms"])
     print(f"  дрейф p95 по порядку прогонов: Спирмен ρ={rho:+.2f}, p={p:.4f} "
           "(ожидаем p не значимо — нет тренда внутри одной конфигурации)")
-    out_dir = ROOT / "results" / "processed"
-    out_dir.mkdir(parents=True, exist_ok=True)
     plot_order(df["run_order"], df["p95_ms"], "p95 задержки, мс",
                f"A/A: p95 по ходу серии (Спирмен ρ={rho:+.2f}, p={p:.3f})",
                out_dir / "aa_p95_vs_order.png")
@@ -283,21 +304,34 @@ def analyze_aa(raw_dir: Path) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--raw-dir", default="results/raw")
+    parser.add_argument("--raw-dir", default=None,
+                        help="каталог с сырыми данными (по умолчанию results/raw или results/raw_aa для --aa)")
+    parser.add_argument("--out-dir", default="results/processed",
+                        help="куда писать CSV и графики (для анализа архивных серий укажите отдельный каталог)")
     parser.add_argument("--aa", action="store_true", help="анализировать results/raw_aa вместо основного эксперимента")
+    parser.add_argument("--exclude", action="append", default=[], metavar="RUN_ID",
+                        help="исключить прогон (повторяемый ключ); только для анализа чувствительности, "
+                             "ничего не пишет в results/processed")
     args = parser.parse_args()
 
     if args.aa:
-        analyze_aa(ROOT / "results" / "raw_aa")
+        analyze_aa(ROOT / (args.raw_dir or "results/raw_aa"), ROOT / args.out_dir)
         return
 
-    raw_dir = ROOT / args.raw_dir
+    raw_dir = ROOT / (args.raw_dir or "results/raw")
     df = load_runs(raw_dir)
     if df.empty:
         print(f"Нет данных в {raw_dir}")
         return
 
-    processed_dir = ROOT / "results" / "processed"
+    if args.exclude:
+        df = df[~df["run_id"].isin(args.exclude)]
+        print(f"Анализ чувствительности: исключены прогоны {args.exclude}, осталось {len(df)}")
+        print(summarize(df).to_string())
+        compare_targets(df)
+        return
+
+    processed_dir = ROOT / args.out_dir
     processed_dir.mkdir(parents=True, exist_ok=True)
     df.to_csv(processed_dir / "runs.csv", index=False)
 
